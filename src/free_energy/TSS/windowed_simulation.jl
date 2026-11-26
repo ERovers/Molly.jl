@@ -1093,7 +1093,44 @@ function setup_tss_worker!(space, specs, gpu_id, ::Type{AT}) where AT
     return nothing
 end
 
+# One long-lived task per worker instead of one per cycle. CUDA.jl keys its per-task state -- the
+# stream above all -- in task-local caches that release only when the wrapper is finalized, so a
+# fresh task every cycle accumulates device memory and the cycle time climbs for the whole run
+struct TSSWorkerLink
+    requests::RemoteChannel{Channel{Any}}
+    results::RemoteChannel{Channel{Any}}
+end
+
+function run_tss_worker_loop(requests::RemoteChannel, results::RemoteChannel)
+    while true
+        request = take!(requests)
+        isnothing(request) && break
+        put!(results, try
+            (:ok, run_tss_worker_cycles(request))
+        catch e
+            (:error, CapturedException(e, catch_backtrace()))
+        end)
+    end
+    return nothing
+end
+
+function tss_worker_link(pid)
+    link = TSSWorkerLink(RemoteChannel(() -> Channel{Any}(1), pid),
+                         RemoteChannel(() -> Channel{Any}(1), pid))
+    remote_do(run_tss_worker_loop, pid, link.requests, link.results)
+    return link
+end
+
+stop_tss_worker_links!(links) = foreach(l -> put!(l.requests, nothing), links)
+
+function take_tss_worker_result(link::TSSWorkerLink)
+    tag, value = take!(link.results)
+    tag === :error && throw(value)
+    return value
+end
+
 const tss_workers_key = Ref{Any}(nothing)
+const tss_worker_links = Ref{Any}(nothing)
 
 function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
     state = sim.state
@@ -1122,8 +1159,9 @@ function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
     key = (WeakRef(state), devices, pids, AT)
     cached = tss_workers_key[]
     if !isnothing(cached) && cached[1].value === state && cached[2:4] == key[2:4]
-        return pids
+        return tss_worker_links[]
     end
+    isnothing(tss_worker_links[]) || stop_tss_worker_links!(tss_worker_links[])
 
     # Every worker holds every window, so any replica can run on any worker. Localized on the host
     # first so that only the evaluation states cross the wire, and once because all workers get it.
@@ -1142,8 +1180,9 @@ function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
             flush(stdout)
         end
     end
+    tss_worker_links[] = [tss_worker_link(pid) for pid in pids]
     tss_workers_key[] = key
-    return pids
+    return tss_worker_links[]
 end
 
 function run_tss_worker_cycles(requests)
@@ -1193,16 +1232,16 @@ end
 
 
 function collect_windowed_tss_observations_distributed!(sim::TSSSimulation,
-                                                        pids,
+                                                        links,
                                                         initial_step::Int,
                                                         log_initial_state::Bool)
     state = sim.state
-    requests = [Any[] for _ in eachindex(pids)]
+    requests = [Any[] for _ in eachindex(links)]
     for (replica_i, replica) in pairs(sim.replicas)
         estimator = state.estimators[replica.active_window]
         active_sys = replica.active_state.active_sys
         # Replicas are dealt out round robin, which is an even split however they move
-        push!(requests[mod1(replica_i, length(pids))], (
+        push!(requests[mod1(replica_i, length(links))], (
             replica_index         = replica_i,
             window                = replica.active_window,
             state_idx             = replica.active_state.active_idx,
@@ -1223,8 +1262,11 @@ function collect_windowed_tss_observations_distributed!(sim::TSSSimulation,
         ))
     end
 
-    futures = [remotecall(run_tss_worker_cycles, pids[i], requests[i]) for i in eachindex(pids)]
-    results = Base.merge(map(fetch, futures)...)
+    # Both workers are running once the requests are in; the takes then collect them in order
+    for (link, request) in zip(links, requests)
+        put!(link.requests, request)
+    end
+    results = Base.merge(map(take_tss_worker_result, links)...)
 
     observations = Vector{WindowedTSSObservation}(undef, length(sim.replicas))
     for replica_i in eachindex(sim.replicas)
@@ -1293,7 +1335,7 @@ function simulate!(sim::TSSSimulation;
 
     parallel_mode = resolve_tss_replica_parallel(sim, replica_parallel, Int(n_threads))
     thread_div = equal_parts(Int(n_threads), length(sim.replicas))
-    worker_pids = nothing
+    worker_links = nothing
     if parallel_mode == :distributed
         # Every GPU by default, but no more of them than there are workers to drive them. CPU
         # replicas have no device to pin, so a worker per process and the ids are labels only
@@ -1308,7 +1350,7 @@ function simulate!(sim::TSSSimulation;
                     "the replicas on, but this is the only process; add them with addprocs and " *
                     "load Molly on them with @everywhere, or use :serial"))
         end
-        worker_pids = setup_tss_workers(devices, sim,
+        worker_links = setup_tss_workers(devices, sim,
                             array_type(sim.replicas[1].active_state.active_sys))
     end
 
@@ -1326,7 +1368,7 @@ function simulate!(sim::TSSSimulation;
         observations = if parallel_mode == :distributed
             collect_windowed_tss_observations_distributed!(
                 sim,
-                worker_pids,
+                worker_links,
                 cycle_start_step,
                 log_initial_state,
             )
