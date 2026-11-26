@@ -56,28 +56,6 @@ function ExtendedStateSpace(thermo_states::AbstractArray{<:ThermoState};
     )
 end
 
-function ExtendedStateSpace(space::ExtendedStateSpace;
-                            partition=space.partition,
-                            thermo_states=space.thermo_states,
-                            systems=space.systems,
-                            integrators=space.integrators,
-                            state_pairwise_inters=space.state_pairwise_inters,
-                            state_specific_inter_lists=space.state_specific_inter_lists,
-                            state_general_inters=space.state_general_inters)
-    return ExtendedStateSpace(
-        partition,
-        thermo_states,
-        systems,
-        integrators,
-        space.betas,
-        space.pressures,
-        space.has_pressure,
-        state_pairwise_inters,
-        state_specific_inter_lists,
-        state_general_inters,
-    )
-end
-
 # The partition evaluates the energies of the states with frozen copies of the
 #   interactions, so a changing bias would be ignored
 function check_thermo_states_history_inters(thermo_states, sim_name)
