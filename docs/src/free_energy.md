@@ -11,7 +11,7 @@ Through the years, researchers have developed a collection of techniques to solv
 ```math
 \Delta F_{A \rightarrow B} = F_B - F_A = k_B T \ln \left \langle \exp\left( - \frac{E_B - E_A}{k_B T} \right) \right \rangle _A
 ```
-Both stare at the audience 
+
 This expresses the free-energy difference in terms of configurations sampled from state *A*. In practice it is useful when states *A* and *B* have sufficient configurational overlap, so that re-evaluating state *B* on samples from *A* is statistically meaningful. This reasoning about unsampled states by re-evaluating sampled states is known as reweighting.
 
 A little over 20 years after Zwanzig introduced FE perturbation, Charles H Bennett expanded on this and developed the [Bennett Acceptance Ratio](https://doi.org/10.1016/0021-9991(76)90078-4) (BAR). Bennett built directly upon the statistical foundation of the Zwanzig equation, and recognized that both forward and reverse energy differences between two states contain complementary information; that is, while Zwanzig’s formulation reweights configurations from a single ensemble to estimate the free energy of another, BAR symmetrizes this process. It combines samples from both states and determines the free energy shift $\Delta F$ that makes each ensemble equally probable under some weighting derived from Boltzmann statistics. In this sense, BAR can be viewed as a generalization of Zwanzig’s exponential averaging, reducing to the Zwanzig equation when only one direction of sampling is available. However, it is because of this that BAR still suffers from the same issue as Zwanzig's reweighting method: the energy difference between states $A$ and $B$ must be small enough such that there is sufficient overlap between their configurational spaces, otherwise the necessary statistics for FE estimation will be very poor and intermediate steps between $A$ and $B$ are needed.
@@ -1636,11 +1636,11 @@ A couple of important things to note for performance:
 
 - **assign `CUDA_VISIBLE_DEVICES` when each worker starts.** A worker that can see every card may claim one it was never assigned and hold onto it for the rest of the run. Starting it with a single device makes that impossible. On each process the GPU id will be 0, which is why `gpu_devices` is all zeros.
 - **`build_λ_systems = false`.** The λ systems, one per thermodynamic state, are most of the memory of a TSS run, and in a distributed run only the workers need them. This keeps memory off the main process, but only use it for distributed runs.
-- **`BLAS.set_num_threads(1)`.** Julia starts dozens of BLAS threads by default. The estimator update is tiny, however each one wakes all threads and starves the ones assign as GPU kernels, making the GPU wait for it. Not setting to one, can cause a slow down of 4.5x on a compute node on a cluster.
+- **`BLAS.set_num_threads(1)`.** Julia starts dozens of BLAS threads by default. The estimator update is tiny, however each call wakes all of them and starves the thread that launches the GPU kernels, making the GPU wait for it. Not setting it to one can cause a slow down of 4.5x on a compute node on a cluster.
 
 !!! warning "PMF deconvolution not (yet) supported on multi GPU"
 
-    PMF deconvolution is not supported with `:distributed`. This is work in progress, so for now recommended to use :serial for any PMF deconvolution TSS.
+    PMF deconvolution is not supported with `:distributed`. This is work in progress, so for now recommended to use `:serial` for any PMF deconvolution TSS.
 
 
 ### Scaling with system size
