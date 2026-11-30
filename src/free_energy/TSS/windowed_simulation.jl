@@ -1097,6 +1097,7 @@ end
 # stream above all -- in task-local caches that release only when the wrapper is finalized, so a
 # fresh task every cycle accumulates device memory and the cycle time climbs for the whole run
 struct TSSWorkerLink
+    pid::Int
     requests::RemoteChannel{Channel{Any}}
     results::RemoteChannel{Channel{Any}}
 end
@@ -1115,13 +1116,32 @@ function run_tss_worker_loop(requests::RemoteChannel, results::RemoteChannel)
 end
 
 function tss_worker_link(pid)
-    link = TSSWorkerLink(RemoteChannel(() -> Channel{Any}(1), pid),
+    link = TSSWorkerLink(pid,
+                         RemoteChannel(() -> Channel{Any}(1), pid),
                          RemoteChannel(() -> Channel{Any}(1), pid))
     remote_do(run_tss_worker_loop, pid, link.requests, link.results)
     return link
 end
 
 stop_tss_worker_links!(links) = foreach(l -> put!(l.requests, nothing), links)
+
+clear_tss_worker_block!() = (tss_worker_block[] = nothing)
+
+# Stops the worker loops and drops what they hold. The block owns the worker's λ systems, so
+# clearing it is what frees the device memory; the loops alone are only a parked task. Call it when
+# the run is over, since the workers are otherwise kept for the next simulate! on the same state
+function stop_tss_workers!()
+    links = tss_worker_links[]
+    if !isnothing(links)
+        stop_tss_worker_links!(links)
+        @sync for link in links
+            @async remotecall_fetch(clear_tss_worker_block!, link.pid)
+        end
+    end
+    tss_worker_links[] = nothing
+    tss_workers_key[] = nothing
+    return nothing
+end
 
 function take_tss_worker_result(link::TSSWorkerLink)
     tag, value = take!(link.results)
@@ -1161,7 +1181,7 @@ function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
     if !isnothing(cached) && cached[1].value === state && cached[2:4] == key[2:4]
         return tss_worker_links[]
     end
-    isnothing(tss_worker_links[]) || stop_tss_worker_links!(tss_worker_links[])
+    stop_tss_workers!()
 
     # Every worker holds every window, so any replica can run on any worker. Localized on the host
     # first so that only the evaluation states cross the wire, and once because all workers get it.
