@@ -1128,18 +1128,16 @@ stop_tss_worker_links!(links) = foreach(l -> put!(l.requests, nothing), links)
 clear_tss_worker_block!() = (tss_worker_block[] = nothing)
 
 # Stops the worker loops and drops what they hold. The block owns the worker's λ systems, so
-# clearing it is what frees the device memory; the loops alone are only a parked task. Call it when
-# the run is over, since the workers are otherwise kept for the next simulate! on the same state
+# clearing it is what frees the device memory; the loops alone are only a parked task. simulate!
+# calls this when it is done, in a finally, so a run that throws releases the GPUs as well
 function stop_tss_workers!()
     links = tss_worker_links[]
-    if !isnothing(links)
-        stop_tss_worker_links!(links)
-        @sync for link in links
-            @async remotecall_fetch(clear_tss_worker_block!, link.pid)
-        end
+    isnothing(links) && return nothing
+    stop_tss_worker_links!(links)
+    @sync for link in links
+        @async remotecall_fetch(clear_tss_worker_block!, link.pid)
     end
     tss_worker_links[] = nothing
-    tss_workers_key[] = nothing
     return nothing
 end
 
@@ -1149,7 +1147,6 @@ function take_tss_worker_result(link::TSSWorkerLink)
     return value
 end
 
-const tss_workers_key = Ref{Any}(nothing)
 const tss_worker_links = Ref{Any}(nothing)
 
 function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
@@ -1176,13 +1173,6 @@ function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
     # The first worker per device, so a session with spare workers can still be used
     pids = workers()[1:length(devices)]
 
-    key = (WeakRef(state), devices, pids, AT)
-    cached = tss_workers_key[]
-    if !isnothing(cached) && cached[1].value === state && cached[2:4] == key[2:4]
-        return tss_worker_links[]
-    end
-    stop_tss_workers!()
-
     # Every worker holds every window, so any replica can run on any worker. Localized on the host
     # first so that only the evaluation states cross the wire, and once because all workers get it.
     # The λ systems are left out: the worker builds its own, and on the host they would hold a
@@ -1201,7 +1191,6 @@ function setup_tss_workers(gpu_devices, sim::TSSSimulation, ::Type{AT}) where AT
         end
     end
     tss_worker_links[] = [tss_worker_link(pid) for pid in pids]
-    tss_workers_key[] = key
     return tss_worker_links[]
 end
 
@@ -1381,75 +1370,81 @@ function simulate!(sim::TSSSimulation;
     end
 
     progress = setup_progress(sim.n_cycles, show_progress)
-    for cycle in 1:sim.n_cycles
-        cycle_start_step = sim.current_step
-        log_initial_state = sim.initial_log_pending
-        choose_windowed_tss_cycle_windows!(sim)
-        observations = if parallel_mode == :distributed
-            collect_windowed_tss_observations_distributed!(
-                sim,
-                worker_links,
-                cycle_start_step,
-                log_initial_state,
-            )
-        elseif parallel_mode == :threads
-            collect_windowed_tss_observations_threaded!(
-                sim,
-                thread_div,
-                cycle_start_step,
-                log_initial_state,
-            )
-        else
-            collect_windowed_tss_observations_serial!(
-                sim,
-                thread_div,
-                cycle_start_step,
-                log_initial_state,
-            )
-        end
-        history_time = state.iteration + 1
-        accumulate_tss_pmf_deconvolution!(
-            sim.pmf,
-            state,
-            observations;
-            history_time = history_time,
-        )
-        max_delta_f = sim.frozen ?
-                      apply_windowed_tss_frozen_observations!(state, observations) :
-                      apply_windowed_tss_observations!(state, observations)
-        sim.frozen || drop_old_tss_pmf_deconvolution_epochs!(sim.pmf, state, state.iteration)
-        sync_windowed_tss_state_to_replica!(state, first(sim.replicas))
-
-        if !sim.frozen && should_log_tss(state.iteration, sim.log_freq)
-            for observation in observations
-                estimator = state.estimators[observation.update_window]
-                log_tss_stats!(
-                    estimator.stats,
-                    estimator,
-                    observation.visited_state,
-                    observation.sampled_next_state,
-                    max_delta_f,
+    try
+        for cycle in 1:sim.n_cycles
+            cycle_start_step = sim.current_step
+            log_initial_state = sim.initial_log_pending
+            choose_windowed_tss_cycle_windows!(sim)
+            observations = if parallel_mode == :distributed
+                collect_windowed_tss_observations_distributed!(
+                    sim,
+                    worker_links,
+                    cycle_start_step,
+                    log_initial_state,
+                )
+            elseif parallel_mode == :threads
+                collect_windowed_tss_observations_threaded!(
+                    sim,
+                    thread_div,
+                    cycle_start_step,
+                    log_initial_state,
+                )
+            else
+                collect_windowed_tss_observations_serial!(
+                    sim,
+                    thread_div,
+                    cycle_start_step,
+                    log_initial_state,
                 )
             end
-            first_observation = first(observations)
-            log_windowed_tss_stats!(
-                state.stats,
+            history_time = state.iteration + 1
+            accumulate_tss_pmf_deconvolution!(
+                sim.pmf,
                 state,
-                first_observation.update_window,
-                first_observation.visited_state,
-                first_observation.sampled_next_state,
-                max_delta_f;
-                replica_indices = [observation.replica_index for observation in observations],
-                replica_update_windows = [observation.update_window for observation in observations],
-                replica_visited_states = [observation.visited_state for observation in observations],
-                replica_sampled_next_states = [observation.sampled_next_state for observation in observations],
-                replica_max_abs_delta_f = fill(max_delta_f, length(observations)),
+                observations;
+                history_time = history_time,
             )
+            max_delta_f = sim.frozen ?
+                          apply_windowed_tss_frozen_observations!(state, observations) :
+                          apply_windowed_tss_observations!(state, observations)
+            sim.frozen || drop_old_tss_pmf_deconvolution_epochs!(sim.pmf, state, state.iteration)
+            sync_windowed_tss_state_to_replica!(state, first(sim.replicas))
 
+            if !sim.frozen && should_log_tss(state.iteration, sim.log_freq)
+                for observation in observations
+                    estimator = state.estimators[observation.update_window]
+                    log_tss_stats!(
+                        estimator.stats,
+                        estimator,
+                        observation.visited_state,
+                        observation.sampled_next_state,
+                        max_delta_f,
+                    )
+                end
+                first_observation = first(observations)
+                log_windowed_tss_stats!(
+                    state.stats,
+                    state,
+                    first_observation.update_window,
+                    first_observation.visited_state,
+                    first_observation.sampled_next_state,
+                    max_delta_f;
+                    replica_indices = [observation.replica_index for observation in observations],
+                    replica_update_windows = [observation.update_window for observation in observations],
+                    replica_visited_states = [observation.visited_state for observation in observations],
+                    replica_sampled_next_states = [observation.sampled_next_state for observation in observations],
+                    replica_max_abs_delta_f = fill(max_delta_f, length(observations)),
+                )
+
+            end
+            sim.current_step += sim.self_adjustment_steps * sim.n_md_steps
+            sim.initial_log_pending = false
+            next_nograd!(progress)
         end
-        sim.current_step += sim.self_adjustment_steps * sim.n_md_steps
-        sim.initial_log_pending = false
-        next_nograd!(progress)
+    finally
+        # The workers hold their λ systems on the GPU for as long as they are alive, so
+        # they are set up for this call and released here, whether it finished or threw
+        parallel_mode == :distributed && stop_tss_workers!()
     end
 
     return state
